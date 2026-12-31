@@ -1,4 +1,4 @@
---version = 9
+--version = 10
 
 -- ----------------------------------------------------------------------------
 --Добавление функциональности технологическому объекту на основе
@@ -246,6 +246,11 @@ OBJECTS = {}
 --Таблица для переиспользования функций построения шагов объекта при горячей
 --перезагрузке (см. reload_tech_object).
 local ptusa_internals = {}
+
+--Объекты, построенные при горячей перезагрузке и ожидающие подтверждения
+--со стороны C++ (см. reload_tech_object_commit). Ссылка в этой таблице не
+--даёт сборщику Lua уничтожить новый объект до окончания проверки.
+ptusa_internals.pending_reload = {}
 
 init_tech_objects = function()
 
@@ -859,19 +864,22 @@ local check_devices_exist = function( obj_info, base_info )
     return nil
 end
 -- ----------------------------------------------------------------------------
---Горячая перезагрузка технологического объекта по его глобальному порядковому
---номеру [N] (см. tech_object_manager::reload_object). Строит новый системный
---объект по описанию init_tech_objects_modes()[ N ] и обновляет ту же обёртку.
---v1: описание берётся текущее (без смены логики); возвращает новый объект.
+--Фаза 1 горячей перезагрузки технологического объекта по его глобальному
+--порядковому номеру [N] (см. tech_object_manager::reload_object). Строит
+--новый системный объект по описанию и запоминает его в pending_reload.
+--Обёртка OBJECTN не трогается: она обновляется в фазе 2
+--(reload_tech_object_commit) после проверки структуры на стороне C++.
+--Возвращает новый объект или nil, если описание отклонено.
 reload_tech_object = function( serial_number )
 
-    local is_ok, err_or_obj = pcall( reload_tech_object_inner, serial_number )
+    local is_ok, new_sys = pcall( reload_tech_object_inner, serial_number )
     if not is_ok then
-        print( "Reload object ["..serial_number.."] error - "..tostring( err_or_obj ) )
-        return 0
+        print( "Reload object ["..serial_number.."] error - "..tostring( new_sys ) )
+        ptusa_internals.pending_reload[ serial_number ] = nil
+        return nil
     end
 
-    return err_or_obj
+    return new_sys
 end
 -- ----------------------------------------------------------------------------
 --Внутренняя реализация reload_tech_object (обёрнута в pcall для диагностики).
@@ -899,7 +907,7 @@ reload_tech_object_inner = function( serial_number )
     if not obj_info then
         print( "Reload object error - no description for object ["..
             tostring( serial_number ).."]." )
-        return 0
+        return nil
     end
 
     --Проверка безопасности: не допускаем изменения того, что привязано в
@@ -907,7 +915,7 @@ reload_tech_object_inner = function( serial_number )
     local reject_reason = check_reload_allowed( obj_info, serial_number )
     if reject_reason then
         print( "Reload object ["..serial_number.."] rejected - "..reject_reason )
-        return 0
+        return nil
     end
 
     local base_info = init_tech_objects_modes()[ serial_number ]
@@ -915,14 +923,14 @@ reload_tech_object_inner = function( serial_number )
     if unknown_device then
         print( "Reload object ["..serial_number.."] rejected - unknown device '"..
             unknown_device.."'. Новые устройства требуют холодного старта." )
-        return 0
+        return nil
     end
 
     local wrapper = object_manager.objects[ serial_number ]
     if not wrapper or not wrapper.sys_tech_object then
         print( "Reload object error - wrapper OBJECT"..tostring( serial_number )..
             " not found." )
-        return 0
+        return nil
     end
 
     local old_sys = wrapper.sys_tech_object
@@ -930,8 +938,16 @@ reload_tech_object_inner = function( serial_number )
     --Внутренние номера и имя в Lua сохраняются.
     local name = obj_info.name or "ОБЪЕКТ"
     local number = obj_info.n or old_sys:get_number()
-    local tech_type = obj_info.tech_type or 1
     local name_Lua = "OBJECT"..serial_number
+
+    --tech_type обязателен: без него объект был бы построен с неверным типом.
+    --Сторона C++ дополнительно сверяет тип с работающим объектом.
+    local tech_type = obj_info.tech_type
+    if not tech_type then
+        print( "Reload object ["..serial_number.."] rejected - no tech_type "..
+            "in description." )
+        return nil
+    end
 
     local modes_count, timers_count, par_float_count, rt_par_float_count,
         par_uint_count, rt_par_uint_count = get_object_par_counts( obj_info )
@@ -975,6 +991,32 @@ reload_tech_object_inner = function( serial_number )
     copy_par( new_sys.rt_par_uint, old_sys.rt_par_uint,
         rt_par_uint_count )
 
+    --Запоминаем новый объект для подтверждения: обёртка обновляется в фазе 2
+    --(reload_tech_object_commit) после проверки структуры на стороне C++.
+    ptusa_internals.pending_reload[ serial_number ] = new_sys
+
+    print( "Object ["..serial_number.."] ("..name_Lua..") rebuilt." )
+
+    return new_sys
+end
+-- ----------------------------------------------------------------------------
+--Фаза 2 горячей перезагрузки: после проверки структуры на стороне C++
+--обновляет обёртку OBJECTN отложенным объектом.
+--Возвращает 1 при успехе, 0 если подтверждать нечего.
+reload_tech_object_commit = function( serial_number )
+
+    local new_sys = ptusa_internals.pending_reload[ serial_number ]
+    if not new_sys then
+        return 0
+    end
+
+    local wrapper = object_manager.objects[ serial_number ]
+    if not wrapper or not wrapper.sys_tech_object then
+        print( "Reload commit error - wrapper OBJECT"..tostring( serial_number )..
+            " not found." )
+        return 0
+    end
+
     --Обновляем ту же обёртку (идентичность и ссылки сохраняются).
     wrapper.sys_tech_object = new_sys
     wrapper.par_float = new_sys.par_float
@@ -984,9 +1026,13 @@ reload_tech_object_inner = function( serial_number )
     wrapper.rt_par_uint = new_sys.rt_par_uint
     wrapper.timers = new_sys.timers
 
-    print( "Object ["..serial_number.."] ("..name_Lua..") rebuilt." )
+    --Прежний объект больше не нужен: обёртка ссылается на новый, отложенная
+    --ссылка снята - прежний объект удалит сборщик Lua.
+    ptusa_internals.pending_reload[ serial_number ] = nil
 
-    return new_sys
+    print( "Object ["..serial_number.."] committed." )
+
+    return 1
 end
 -- ----------------------------------------------------------------------------
 -- ----------------------------------------------------------------------------
